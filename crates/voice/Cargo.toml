@@ -35,9 +35,11 @@ chacha20poly1305 = { version = "=0.10.1", default-features = false, features = [
 opus2 = { version = "=0.4.0", default-features = false, features = ["backend-libopus", "static", "bundled"] }
 rtrb = "=0.4.0"
 cpal = { version = "=0.18.2", default-features = false }
-# RustCord: "Voice Isolation" noise suppression (pure-Rust RNNoise port, BSD-3-Clause).
-# No default features: those build its command-line tool.
-nnnoiseless = { version = "=0.5.2", default-features = false }
+# RustCord: "Voice Isolation" con DPDFNet (DeepFilterNet2 @ 16 kHz, ONNX embebido en el
+# crate; modelo validado por el usuario). ort 2.0.0-rc.15 con binarios precompilados.
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries"] }
+# STFT/ISTFT del módulo dfnet (sin unsafe, sin C).
+realfft = "3"
 # RustCord: "Echo Cancellation" (WebRTC's AEC3 as a pure-Rust port, BSD-3-Clause); no C++
 # or build script.
 sonora = "=0.3.0"

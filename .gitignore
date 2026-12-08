@@ -33,3 +33,5 @@ rustcord.exe.keep
 .claude/
 .vscode/
 .idea/
+dpdfnet_baseline.onnx
+*.log

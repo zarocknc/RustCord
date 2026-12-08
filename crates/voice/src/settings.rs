@@ -39,6 +39,9 @@ pub struct AudioSettings {
     /// Input sensitivity: the microphone level (dBFS, `-80.0..=0.0`) above which you are sent
     /// and shown as speaking. Quieter sound, such as headphone bleed, is dropped.
     pub input_sensitivity_db: f32,
+    /// DPDFNet dry mix, `0.0..=1.0`: 0.0 keeps the full AI suppression (only your voice),
+    /// higher values blend the raw microphone back in (0.5 = half the room back).
+    pub dfnet_dry_mix: f32,
 }
 impl Default for AudioSettings {
     fn default() -> Self {
@@ -52,6 +55,7 @@ impl Default for AudioSettings {
             automatic_gain_control: false,
             listen_to_mic: false,
             input_sensitivity_db: f32::from(crate::audio::SEND_THRESHOLD_DB),
+            dfnet_dry_mix: 0.0,
         }
     }
 }
@@ -67,6 +71,9 @@ static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
 static GAIN_CONTROL: AtomicBool = AtomicBool::new(false);
+/// DPDFNet dry mix, thousandths of raw microphone blended back over the enhanced voice
+/// (`0` = only your voice; `1000` = the room as it is). Read per frame by `dfnet.rs`.
+static DFNET_DRY_MIX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn devices() -> std::sync::MutexGuard<'static, (Option<String>, Option<String>)> {
     DEVICES
@@ -89,6 +96,13 @@ pub fn set_audio_settings(settings: &AudioSettings) {
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
     GAIN_CONTROL.store(settings.automatic_gain_control, Ordering::Release);
+    DFNET_DRY_MIX.store(
+        gain(settings.dfnet_dry_mix, 1.0)
+            .clamp(0.0, 1.0)
+            .mul_add(1000.0, 0.5)
+            .round() as u32,
+        Ordering::Release,
+    );
     LISTEN.store(settings.listen_to_mic, Ordering::Release);
     let sensitivity = if settings.input_sensitivity_db.is_finite() {
         settings.input_sensitivity_db.clamp(-80.0, 0.0).round() as i16
@@ -117,6 +131,7 @@ pub fn audio_settings() -> AudioSettings {
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
         listen_to_mic: listen_to_mic(),
         input_sensitivity_db: f32::from(send_threshold_db()),
+        dfnet_dry_mix: dfnet_dry_mix(),
     }
 }
 
@@ -187,6 +202,10 @@ pub(crate) fn listen_to_mic() -> bool {
 pub(crate) fn input_gain() -> f32 {
     f32::from_bits(INPUT_GAIN.load(Ordering::Acquire))
 }
+/// DPDFNet dry mix in thousandths (`0` = only the enhanced voice).
+pub(crate) fn dfnet_dry_mix() -> f32 {
+    f32::from_bits(DFNET_DRY_MIX.load(Ordering::Acquire)) / 1000.0
+}
 pub(crate) fn output_gain() -> f32 {
     f32::from_bits(OUTPUT_GAIN.load(Ordering::Acquire))
 }
@@ -215,7 +234,7 @@ pub(crate) fn scale(frame: &mut Frame, gain: f32) {
 pub(crate) struct Processing {
     echo: Option<Box<crate::echo::Canceller>>,
     agc: Option<crate::agc::Agc>,
-    denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    dfnet: Option<crate::dfnet::DfNet>,
 }
 impl Processing {
     /// 20 ms the speakers played: the echo canceller's reference (ignored while it is off).
@@ -246,28 +265,12 @@ impl Processing {
             0.0
         };
         if ISOLATION.load(Ordering::Acquire) {
-            const HOP: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
-            let denoiser = self
-                .denoiser
-                .get_or_insert_with(nnnoiseless::DenoiseState::new);
-            // RNNoise works on 16-bit-scaled samples.
-            let mut input = [0.0f32; HOP];
-            let mut output = [0.0f32; HOP];
-            for hop in frame.chunks_exact_mut(HOP) {
-                for (scaled, sample) in input.iter_mut().zip(hop.iter()) {
-                    *scaled = sample * 32_768.0;
-                }
-                denoiser.process_frame(&mut output, &input);
-                for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
-                    *sample = if denoised.is_finite() {
-                        (denoised / 32_768.0).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                }
-            }
+            // RustCord: "Voice Isolation" por DPDFNet (DeepFilterNet2 @ 16 kHz) — suprime
+            // ruido impulsivo (mouse/teclado) y no estacionario que RNNoise deja pasar.
+            let dfnet = self.dfnet.get_or_insert_with(crate::dfnet::DfNet::new);
+            dfnet.process_frame(frame);
         } else {
-            self.denoiser = None;
+            self.dfnet = None;
         }
         scale(frame, input_gain());
         raised
@@ -412,10 +415,10 @@ mod tests {
             processing.apply(&mut noisy);
         }
         assert!(noisy.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
-        assert!(processing.denoiser.is_some());
+        assert!(processing.dfnet.is_some());
         ISOLATION.store(false, Ordering::Release);
         processing.apply(&mut noisy);
-        assert!(processing.denoiser.is_none(), "Studio frees the denoiser");
+        assert!(processing.dfnet.is_none(), "Studio frees the denoiser");
         INPUT_GAIN.store(1.0f32.to_bits(), Ordering::Release);
     }
 

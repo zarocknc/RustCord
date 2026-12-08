@@ -3383,6 +3383,23 @@ impl RustCord {
             self.voice_ui.prefs.custom_profile = true;
             self.voice_ui.changed();
         }
+        // RustCord: AI suppression strength (DPDFNet dry mix), live while Voice Isolation is on.
+        if iso {
+            ui.add_space(12.0);
+            field_label(ui, t, "AI Suppression Strength");
+            let new_value = {
+                let prefs = &mut self.voice_ui.prefs;
+                let value = &mut prefs.dfnet_suppression;
+                let r = volume_slider(ui, value, 100.0, col);
+                save |= r.drag_stopped() || (r.changed() && !r.dragged());
+                *value
+            };
+            if (new_value - self.voice_ui.prefs.dfnet_suppression).abs() > 0.5 {
+                self.voice_ui.set_dfnet_suppression(new_value);
+                self.voice_ui.apply();
+            }
+            ui.add_space(6.0);
+        }
         if custom {
         if let Some(v) = toggle_row(ui, t, "Noise Suppression", "Reduces background noise from your microphone.", iso) {
             self.voice_ui.set_voice_isolation(v);

@@ -49,7 +49,7 @@ impl InputGate {
         let held = threshold == i16::MIN;
         let threshold = f32::from(threshold.clamp(-80, 0)) - if closing { 3.0 } else { 0.0 };
         if level_db(frame) > threshold {
-            self.remaining = 10;
+            self.remaining = 25; // 500 ms: la cola de la frase sale completa
         } else {
             self.remaining = self.remaining.saturating_sub(1);
         }
@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     // Device-free part of Serein's `audio::debug_processing_check`.
     #[test]
-    fn energy_gate_opens_ramps_and_releases_after_200ms() {
+    fn energy_gate_opens_ramps_and_releases_after_500ms() {
         let mut gate = InputGate::default();
         let mut quiet = [0.0001; 960];
         assert!(!gate.apply(&mut quiet, Some(-55)) && quiet == [0.0; 960]);
@@ -113,7 +113,7 @@ mod tests {
         assert!(gate.apply(&mut speech, Some(-55)));
         let lead = gate.take_lead().unwrap();
         assert!(lead[0] < lead[959], "opening ramps instead of clicking");
-        for _ in 0..11 {
+        for _ in 0..26 {
             gate.apply(&mut [0.0; 960], Some(-55));
         }
         assert!(!gate.apply(&mut [0.0; 960], Some(-55)));

@@ -176,6 +176,8 @@ pub struct VoicePrefs {
     pub output_name: Option<String>,
     /// Microphone volume, 0–100 %.
     pub input_volume: f32,
+    /// AI noise suppression strength, 0–100 % (100 = DPDFNet full suppression).
+    pub dfnet_suppression: f32,
     /// Speaker volume, 0–200 %.
     pub output_volume: f32,
     /// Input profile: Voice Isolation (noise suppression) or Studio (none).
@@ -228,6 +230,7 @@ impl Default for VoicePrefs {
             output_device: None,
             output_name: None,
             input_volume: 100.0,
+            dfnet_suppression: 100.0,
             output_volume: 100.0,
             voice_isolation: true,
             automatic_gain_control: true,
@@ -258,6 +261,7 @@ impl VoicePrefs {
             input_device: self.input_device.clone(),
             output_device: self.output_device.clone(),
             input_volume: self.input_volume / 100.0,
+            dfnet_dry_mix: (100.0 - self.dfnet_suppression.clamp(0.0, 100.0)) / 100.0,
             output_volume: self.output_volume / 100.0,
             voice_isolation: self.voice_isolation,
             echo_cancellation: if self.custom_profile { self.echo_cancellation } else { self.voice_isolation },
@@ -413,6 +417,15 @@ impl VoiceUi {
     pub fn set_voice_isolation(&mut self, on: bool) {
         if self.prefs.voice_isolation != on {
             self.prefs.voice_isolation = on;
+            self.changed();
+        }
+    }
+
+    /// AI noise suppression strength, 0–100 % (100 = full DPDFNet suppression).
+    pub fn set_dfnet_suppression(&mut self, percent: f32) {
+        let v = percent.clamp(0.0, 100.0);
+        if self.prefs.dfnet_suppression != v {
+            self.prefs.dfnet_suppression = v;
             self.changed();
         }
     }

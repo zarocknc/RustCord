@@ -40,6 +40,7 @@ mod audio;
 mod ogg_opus;
 mod capture;
 mod crypto;
+mod dfnet;
 mod echo;
 mod health;
 mod jitter;
