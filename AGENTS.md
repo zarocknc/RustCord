@@ -64,16 +64,26 @@ TE-9072 (webcam+mic, DirectSound @44.1kHz — réplica WASAPI de PortAudio ROTA 
     RustCord hereda el problema — por eso el módulo DPDFNet ahí dentro necesita el
     contenido que le llega, y la captura WASAPI corrupta lo rompe igual.
 12. `ort 2.0.0-rc.15`: `Environment` vía `ort::init()...build()` (una sola por proceso,
-    `OnceLock`), `Session::builder(&env)?`, campos `inputs/outputs` privados (usar los
-    métodos), `config` por valor en `build_input_stream`, nombres de I/O hardcodeados
-    (`Outlet.name` es privado).
-13. `realfft` inverse `make_input_vec()` = **N/2 (160)** complejos, no N/2+1: el bin de
-    Nyquist (160) va implícito — `icplx[160]` panics (`len 160, index 160`). Forzar
-    `icplx[159].im = 0` NO es suficiente ni correcto para bin 159.
+    `OnceLock`), `Session::builder(&env)?`, usar `with_intra_threads(1)` (en Ryzen 5500
+    fue 34% más rápido y 3.3× menos jitter: `1.11 ms` avg / `2.46 ms` max vs `8.08 ms`
+    con 4 hilos), campos `inputs/outputs` privados, nombres de I/O `"spec"`/`"state_in"`.
+13. `realfft` `ComplexToReal::make_input_vec()` tiene longitud `N/2 + 1 = 161` complejos
+    (DC en `0`, Nyquist en `160`, ambos con parte imaginaria `0.0`); su salida `td` tiene
+    longitud `N = 320` y NO divide por `N` (dividir manualmente por `320.0`).
 14. RustCord compila Opus con **CMake** (instalar cmake; scoop sirve). MSVC 2022 ✓.
-15. El **AGC** normaliza habla a −20 dBFS — con AGC ON, el volumen del slider se aplica
-    ANTES del AGC... en RustCord el orden real es AGC → DfNet → volumen, y el volumen
-    al final SÍ funciona (el problema era la salida fuera de rango del DfNet, no el AGC).
+15. Interacción **AGC + DPDFNet + InputGate + loopback AEC3** (`crates/voice/src/audio.rs`):
+    - El orden de etapas es `AEC3 -> AGC -> DfNet -> volumen -> InputGate`.
+    - `audio.rs` originalmente sumaba `raised` (del AGC, hasta `+30 dB`) al umbral del gate
+      para que RNNoise no abriera el gate con ruido de sala. Con DPDFNet el ruido cae a
+      `-80..-100 dBFS`, así que sumar `+30 dB` subía el umbral real a `-40 dBFS` incluso
+      con el slider en `-70 dB`, cortando las sílabas finales suaves. Fix: omitir `+raised`
+      en el gate cuando `voice_isolation()` está activo.
+    - En el mic test local (`loopback == true`), no alimentar `active.played` a `AEC3`
+      (`if capturing && !loopback`): tu propia voz reproducida con delay hacía que AEC3
+      suprimiera la cola de tus frases.
+    - El lag causal exacto de DPDFNet baseline es **800 muestras @ 16 kHz (5 hops = 50 ms)**:
+      la mezcla wet/dry del slider "AI Suppression Strength" usa una cola de retardo de 5
+      hops (`VecDeque<[f32; 160]>`) para evitar eco/comb filter.
 
 ### Python / deps
 16. `fast-dpdfnet optimize` necesita `torch` (para el export batched) y `onnx` — pero la

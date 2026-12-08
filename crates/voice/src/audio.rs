@@ -428,7 +428,9 @@ fn worker(
             let Ok(played) = active.played.pop() else {
                 break;
             };
-            if capturing {
+            // In the local mic test (`loopback`), the speakers play the user's own delayed voice:
+            // feeding that into AEC3 makes the echo canceller suppress trailing syllables.
+            if capturing && !loopback {
                 processing.played(&played);
             }
         }
@@ -451,14 +453,18 @@ fn worker(
                 crate::settings::scale(&mut own, speaker);
                 let _ = active.monitor.push(own);
             }
-            let level = (crate::activity::level_db(&frame) - raised).max(-100.0);
+            // With DPDFNet active, room noise boosted by AGC is already suppressed to -80..-100 dBFS;
+            // adding `+raised` (up to +30 dB) onto the gate threshold pushed it to -40 dBFS even
+            // at -70 dB sensitivity and chopped soft word endings.
+            let gate_raised = if crate::settings::voice_isolation() { 0.0 } else { raised };
+            let level = (crate::activity::level_db(&frame) - gate_raised).max(-100.0);
             gate.level.store(level.to_bits(), Ordering::Release);
             if !loopback {
                 CALL_INPUT_LEVEL.store(level.to_bits(), Ordering::Relaxed);
             }
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
             let threshold = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
-            let threshold = threshold.saturating_add(raised.round() as i16);
+            let threshold = threshold.saturating_add(gate_raised.round() as i16);
             if active.send_gate.apply(&mut frame, Some(threshold)) {
                 let lead = active.send_gate.take_lead();
                 for mut frame in lead.into_iter().chain([frame]) {

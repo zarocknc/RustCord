@@ -12,8 +12,9 @@
 | Supresión en vivo (aten=0) | ✅ usuario: "solo escucho mi voz bien" |
 | SNR | +43 dB medido (piso -59→-117 dB, voz preservada) |
 | RustCord app + Aislamiento de voz (DPDFNet) | ✅ usuario: "por fin funciona... si silencia el teclado y mouse" |
-| Gate 500 ms (cola del habla completa) | ✅ parche aplicado, 155/155 tests |
-| Limitador de pico (fix del volumen al 1%) | ✅ aplicado + normalización realfft (÷320) |
+| Gate 500 ms + fix `raised` con DPDFNet + no AEC3 en loopback | ✅ parche aplicado, 156/156 tests |
+| Normalización realfft (`÷320`) + `intra_threads = 1` | ✅ `peak=0.2719` (paridad exacta vs Python `0.2717`), `1.11 ms` avg / `2.46 ms` max |
+| Slider "AI Suppression Strength" (0–100%) | ✅ cableado con `f32::to_bits` + retardo causal de 5 hops (50 ms) sin eco |
 
 ## ⚙️ Configuración final de producción
 
@@ -26,20 +27,22 @@
 
 ## 🔧 Fixes aplicados sobre RustCord upstream (rama dpdfnet)
 
-1. `crates/voice/src/dfnet.rs` (NUEVO) — DPDFNet: ort session + Decim3/Interp3 FIR + STFT/OLA + limitador de pico
-2. `crates/voice/src/settings.rs` — campo `dfnet_dry_mix` en AudioSettings + static + getter + store
-3. `crates/voice/src/activity.rs` — release del gate 200→500 ms + test actualizado
-4. `crates/voice/src/lib.rs` — `mod dfnet`
-5. `crates/voice/Cargo.toml` — ort + realfft (nnnoiseless fuera)
-6. `apps/rustcord/src/ui/settings.rs` — slider "AI Suppression Strength" en la página de Voz
-7. `apps/rustcord/src/voice_call.rs` — `VoicePrefs.dfnet_suppression` + setter + mapping
+1. `crates/voice/src/dfnet.rs` (NUEVO) — DPDFNet: ort (`intra_threads=1`) + Decim3/Interp3 FIR + STFT/OLA + IFFT `÷320` + mezcla wet/dry alineada (5 hops)
+2. `crates/voice/src/audio.rs` — omitir `processing.played` en `loopback` (mic test) y no sumar `raised` del AGC al umbral del gate cuando DPDFNet está activo
+3. `crates/voice/src/settings.rs` — `AudioSettings.dfnet_dry_mix` + `DFNET_DRY_MIX` (`f32::to_bits`) + `voice_isolation()`
+4. `crates/voice/src/activity.rs` — release del gate 200→500 ms + test actualizado
+5. `crates/voice/src/lib.rs` — `mod dfnet`
+6. `crates/voice/Cargo.toml` — ort + realfft (nnnoiseless fuera)
+7. `apps/rustcord/src/ui/settings.rs` — slider "AI Suppression Strength" en la página de Voz (con `r.changed()` aplicando en vivo)
+8. `apps/rustcord/src/voice_call.rs` — `VoicePrefs.dfnet_suppression` + mapping
 
 ## 🧪 Hallazgos técnicos clave (ver AGENTS.md para el detalle)
 
-- **PortAudio-WASAPI + TE-9072 = robótico** (desajuste 44.1/48 sin AUTOCONVERTPCM). DirectSound limpio. Chrome limpio.
-- **`realfft` no normaliza la IFFT** (÷320 faltante = +50 dB) — la causa del volumen al 1% y del medidor muerto.
-- **VB-Cable no transporta tras cambiar formatos con streams activos** (ni tras reboot). Reinstalación del driver = reset. (Descartado como ruta: el módulo integrado lo reemplaza.)
-- El lag causal del pipeline = **800 samples @48k (50 ms)** — verificar con búsqueda de lag, no asumir.
+- **PortAudio-WASAPI + TE-9072 = robótico** (desajuste 44.1/48 sin AUTOCONVERTPCM). En RustCord (`cpal`), TE-9072 abre limpio a **48 kHz estéreo (2 ch)**.
+- **`realfft` no normaliza la IFFT** (`÷320` faltante = `+50 dB`) — causaba el volumen al 1% y saturación.
+- **Corte de cola al final de frases**: combinar `AGC (+30 dB)` sumado al umbral del gate + `AEC3` escuchando el propio loopback del mic test cortaba las sílabas finales suaves.
+- **VB-Cable no transporta tras cambiar formatos con streams activos** (ni tras reboot). Descartado: el módulo integrado lo reemplaza.
+- El lag causal del pipeline = **800 samples @ 16 kHz (5 hops = 50 ms)**.
 
 ## 📌 Pendientes (v1.1+)
 

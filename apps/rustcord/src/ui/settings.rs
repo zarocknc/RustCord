@@ -3387,15 +3387,13 @@ impl RustCord {
         if iso {
             ui.add_space(12.0);
             field_label(ui, t, "AI Suppression Strength");
-            let new_value = {
-                let prefs = &mut self.voice_ui.prefs;
-                let value = &mut prefs.dfnet_suppression;
+            let changed = {
+                let value = &mut self.voice_ui.prefs.dfnet_suppression;
                 let r = volume_slider(ui, value, 100.0, col);
                 save |= r.drag_stopped() || (r.changed() && !r.dragged());
-                *value
+                r.changed()
             };
-            if (new_value - self.voice_ui.prefs.dfnet_suppression).abs() > 0.5 {
-                self.voice_ui.set_dfnet_suppression(new_value);
+            if changed {
                 self.voice_ui.apply();
             }
             ui.add_space(6.0);

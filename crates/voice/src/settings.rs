@@ -71,9 +71,8 @@ static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
 static GAIN_CONTROL: AtomicBool = AtomicBool::new(false);
-/// DPDFNet dry mix, thousandths of raw microphone blended back over the enhanced voice
-/// (`0` = only your voice; `1000` = the room as it is). Read per frame by `dfnet.rs`.
-static DFNET_DRY_MIX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// DPDFNet dry mix (`0.0` = only your voice; `1.0` = the room as it is), stored as `f32::to_bits`.
+static DFNET_DRY_MIX: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 
 fn devices() -> std::sync::MutexGuard<'static, (Option<String>, Option<String>)> {
     DEVICES
@@ -96,13 +95,12 @@ pub fn set_audio_settings(settings: &AudioSettings) {
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
     GAIN_CONTROL.store(settings.automatic_gain_control, Ordering::Release);
-    DFNET_DRY_MIX.store(
-        gain(settings.dfnet_dry_mix, 1.0)
-            .clamp(0.0, 1.0)
-            .mul_add(1000.0, 0.5)
-            .round() as u32,
-        Ordering::Release,
-    );
+    let dry_mix = if settings.dfnet_dry_mix.is_finite() {
+        settings.dfnet_dry_mix.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    DFNET_DRY_MIX.store(dry_mix.to_bits(), Ordering::Release);
     LISTEN.store(settings.listen_to_mic, Ordering::Release);
     let sensitivity = if settings.input_sensitivity_db.is_finite() {
         settings.input_sensitivity_db.clamp(-80.0, 0.0).round() as i16
@@ -202,9 +200,12 @@ pub(crate) fn listen_to_mic() -> bool {
 pub(crate) fn input_gain() -> f32 {
     f32::from_bits(INPUT_GAIN.load(Ordering::Acquire))
 }
-/// DPDFNet dry mix in thousandths (`0` = only the enhanced voice).
+/// DPDFNet dry mix (`0.0` = only the enhanced voice, `1.0` = raw mic).
 pub(crate) fn dfnet_dry_mix() -> f32 {
-    f32::from_bits(DFNET_DRY_MIX.load(Ordering::Acquire)) / 1000.0
+    f32::from_bits(DFNET_DRY_MIX.load(Ordering::Acquire))
+}
+pub(crate) fn voice_isolation() -> bool {
+    ISOLATION.load(Ordering::Acquire)
 }
 pub(crate) fn output_gain() -> f32 {
     f32::from_bits(OUTPUT_GAIN.load(Ordering::Acquire))
@@ -382,6 +383,7 @@ mod tests {
             automatic_gain_control: true,
             listen_to_mic: true,
             input_sensitivity_db: -200.0,
+            dfnet_dry_mix: 0.25,
         });
         let now = audio_settings();
         assert!(now.listen_to_mic && now.echo_cancellation);

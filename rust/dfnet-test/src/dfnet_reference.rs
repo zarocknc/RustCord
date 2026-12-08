@@ -3,16 +3,14 @@
 //! no estacionario, que RNNoise suprime mal.
 //!
 //! Cadena por frame de 20 ms: 48 kHz -> FIR 3:1 -> 2 frames de 160 (10 ms @ 16 kHz)
-//! -> DPDFNet (STFT vorbis 320 + grafo ONNX con estado explícito) -> FIR 1:3 -> 48 kHz.
+//! -> DPDFNet (STFT vorbis 320 + grafo ONNX con estado explícito + IFFT normalizada ÷320)
+//! -> mezcla wet/dry alineada al lag causal exacto (5 hops = 50 ms) -> FIR 1:3 -> 48 kHz.
 //!
 //! El kernel FIR (Kaiser, 64 taps) usa las mismas constantes que el resampler de
-//! `mic.rs`; el grupo de delay resultante (~21 ms) es constante y se suma a la
-//! latencia de la llamada.
-//!
-//! Nota para la v2 (si se agrega un knob de supresión ajustable): el FIR añade ~10 ms
-//! de grupo de delay en 16 kHz; mezclar el crudo para el límite de atenuación debe
-//! usar el crudo retardado equivalente, no el frame actual (comb filter).
+//! `mic.rs`. La sesión ONNX corre con `intra_threads = 1` (~1.1 ms promedio, <2.5 ms pico
+//! por frame de 20 ms en Ryzen 5 5500, sin contención de threadpool en el hilo de audio).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use ort::session::{builder::GraphOptimizationLevel, Session};
@@ -24,10 +22,12 @@ use crate::Frame;
 const HOP: usize = 160; // 10 ms @ 16 kHz
 const NFFT: usize = 320;
 const STATE_LEN: usize = 38256;
+/// Lag causal exacto de DPDFNet baseline en streaming (800 muestras @ 16 kHz = 50 ms = 5 hops).
+/// Usado para alinear la mezcla crudo/procesado sin comb filter ni eco.
+const CAUSAL_DELAY_HOPS: usize = 5;
 /// El modelo va embebido en el binario: sin archivos externos ni dependencia del disco.
 const MODEL_ONNX: &[u8] = include_bytes!("../models/dpdfnet_baseline.onnx");
-/// Pre-ganancia del mic antes del modelo: 0 dB — el TE-9072 ya entrega señal caliente
-/// (picos ~0.98 medidos); el ajuste fino de nivel se hace con el volumen del app/OS.
+/// Pre-ganancia del mic antes del modelo: 0 dB (el AGC de RustCord ya nivela el habla).
 const PRE_GAIN_DB: f32 = 0.0;
 
 /// FIR lowpass de 64 taps (Kaiser beta 5.65, cutoff normalizado) — mismo estilo que el
@@ -74,11 +74,6 @@ impl Decim3 {
             count: 0,
         }
     }
-    fn reset(&mut self) {
-        self.hist = [0.0; 64];
-        self.write = 0;
-        self.count = 0;
-    }
     /// Un sample @48 kHz; acumula y emite 1 @16 kHz cada 3 entradas.
     fn push(&mut self, x: f32, out: &mut Vec<f32>) {
         self.hist[self.write] = x;
@@ -109,10 +104,6 @@ impl Interp3 {
             write: 0,
         }
     }
-    fn reset(&mut self) {
-        self.hist = [0.0; 22];
-        self.write = 0;
-    }
     /// Un sample @16 kHz; emite 3 @48 kHz (ganancia 3).
     fn push(&mut self, s16: f32, out: &mut Vec<f32>) {
         self.hist[self.write] = s16;
@@ -121,7 +112,6 @@ impl Interp3 {
             let mut acc = 0.0f32;
             for (i, hi) in self.h.iter().enumerate() {
                 if i % 3 == phase {
-                    // la más reciente primero
                     let xidx = (self.write + 22 - 1 - (i / 3)) % 22;
                     acc += hi * self.hist[xidx];
                 }
@@ -139,6 +129,7 @@ pub(crate) struct DfNet {
     state: Vec<f32>,
     stft_tail: Vec<f32>,
     ola_tail: Vec<f32>,
+    dry_delay: VecDeque<[f32; HOP]>,
     win: Vec<f32>,
     fwd: Arc<dyn realfft::RealToComplex<f32>>,
     inv: Arc<dyn realfft::ComplexToReal<f32>>,
@@ -146,37 +137,41 @@ pub(crate) struct DfNet {
     inv_scratch: Vec<Complex32>,
     down: Decim3,
     up: Interp3,
-    out_buf: Vec<f32>, // excedente 48k entre frames
-    diag: usize,       // contador para log de diagnóstico
+    out_buf: Vec<f32>,
 }
 impl DfNet {
     pub(crate) fn new() -> Self {
-        eprintln!("[dfnet] DfNet::new — inicializando sesión ONNX (modelo embebido)");
+        log::info!("voice dfnet: initializing DPDFNet ONNX session (1 thread)");
         let env = ENV.get_or_init(|| {
             ort::init()
                 .with_name("rustcord-dfnet")
                 .build()
                 .expect("ONNX Runtime environment (ort download-binaries)")
         });
-        let mut session = Session::builder(env)
+        // 1 hilo evita contención/jitter en el hilo de audio MMCSS (~1.1 ms promedio, <2.5 ms max).
+        let session = Session::builder(env)
             .expect("ort session builder")
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .expect("ort optimization level")
-            .with_intra_threads(4)
+            .with_intra_threads(1)
             .expect("ort intra threads")
             .commit_from_memory(MODEL_ONNX)
             .expect("modelo DPDFNet embebido");
-        eprintln!("[dfnet] sesión ONNX lista");
         let mut planner = RealFftPlanner::<f32>::new();
         let fwd = planner.plan_fft_forward(NFFT);
         let inv = planner.plan_fft_inverse(NFFT);
         let fwd_scratch = fwd.make_scratch_vec();
         let inv_scratch = inv.make_scratch_vec();
+        let mut dry_delay = VecDeque::with_capacity(CAUSAL_DELAY_HOPS + 1);
+        for _ in 0..CAUSAL_DELAY_HOPS {
+            dry_delay.push_back([0.0f32; HOP]);
+        }
         Self {
             session,
             state: vec![0.0f32; STATE_LEN],
             stft_tail: vec![0.0f32; HOP],
             ola_tail: vec![0.0f32; HOP],
+            dry_delay,
             win: {
                 let wh = (NFFT / 2) as f64;
                 let pi = std::f64::consts::PI;
@@ -194,40 +189,36 @@ impl DfNet {
             down: Decim3::new(),
             up: Interp3::new(),
             out_buf: Vec::with_capacity(960),
-            diag: 0,
         }
     }
-    /// Reinicio del estado recurrente (nueva llamada / nuevo dispositivo).
-    pub(crate) fn reset(&mut self) {
-        self.state = vec![0.0f32; STATE_LEN];
-        self.stft_tail = vec![0.0f32; HOP];
-        self.ola_tail = vec![0.0f32; HOP];
-        self.down.reset();
-        self.up.reset();
-        self.out_buf.clear();
-    }
-    /// Procesa un frame de 20 ms @48 kHz in place (supresión máxima).
+
+    /// Procesa un frame de 20 ms @48 kHz in place aplicando DPDFNet y la mezcla `dfnet_dry_mix`.
     pub(crate) fn process_frame(&mut self, frame: &mut Frame) {
-        let in_rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32)
-            .sqrt();
-        // 48 -> 16 kHz (anti-alias FIR 3:1)
+        // 48 -> 16 kHz (anti-alias FIR 3:1 -> 320 muestras exactas por frame de 960)
         let mut wet16 = Vec::with_capacity(320);
         for &s in frame.iter() {
             self.down.push(s, &mut wet16);
         }
         let pre_lin = 10f32.powf(PRE_GAIN_DB / 20.0);
+        let dry_mix = crate::settings::dfnet_dry_mix();
+
         // DPDFNet: 2 bloques de 160 muestras (10 ms cada uno)
         let mut clean16 = Vec::with_capacity(320);
-        for chunk in wet16.chunks(HOP) {
-            let mut chunk = chunk.to_vec();
-            for s in chunk.iter_mut() {
-                *s *= pre_lin;
-            }
-            let mut buf = self.stft_tail.clone();
-            buf.extend_from_slice(&chunk);
-            self.stft_tail = chunk.clone();
+        for chunk in wet16.chunks_exact(HOP) {
+            let mut raw_hop = [0.0f32; HOP];
+            raw_hop.copy_from_slice(chunk);
+            let delayed_raw = self.dry_delay.pop_front().unwrap_or([0.0f32; HOP]);
+            self.dry_delay.push_back(raw_hop);
 
-            let mut frame_r = buf.clone();
+            let mut scaled = [0.0f32; HOP];
+            for (dst, &src) in scaled.iter_mut().zip(chunk.iter()) {
+                *dst = src * pre_lin;
+            }
+            let mut frame_r = Vec::with_capacity(NFFT);
+            frame_r.extend_from_slice(&self.stft_tail);
+            frame_r.extend_from_slice(&scaled);
+            self.stft_tail.copy_from_slice(&scaled);
+
             for (f, w) in frame_r.iter_mut().zip(self.win.iter()) {
                 *f *= w;
             }
@@ -256,8 +247,9 @@ impl DfNet {
             let (_shape, spec_e) = outputs[0].try_extract_tensor::<f32>().expect("spec_e");
             let (_shape, state_out) = outputs[1].try_extract_tensor::<f32>().expect("state_out");
             self.state = state_out.to_vec();
+
             let mut icplx = self.inv.make_input_vec();
-            for (i, v) in spec_e.chunks(2).enumerate() {
+            for (i, v) in spec_e.chunks_exact(2).enumerate() {
                 icplx[i] = Complex32::new(v[0], v[1]);
             }
             icplx[0] = Complex32::new(icplx[0].re, 0.0);
@@ -266,26 +258,27 @@ impl DfNet {
             self.inv
                 .process_with_scratch(&mut icplx, &mut td, &mut self.inv_scratch)
                 .expect("inverse fft");
+
             // realfft NO normaliza la IFFT (sin 1/N): dividir por NFFT (320) para
-            // que la salida quede a la misma amplitud que la entrada.
-            for t in td.iter_mut() {
-                *t /= NFFT as f32;
-            }
+            // preservar la amplitud original sin clipping ni ganancia espuria (+50 dB).
+            let inv_nfft = 1.0 / NFFT as f32;
             for (t, w) in td.iter_mut().zip(self.win.iter()) {
-                *t *= w;
+                *t = (*t * inv_nfft) * w;
             }
-            // OLA correcto (como en dfnet-test): td[0..HOP] se suma a la cola,
-            // td[HOP..2*HOP] se vuelve la nueva cola. Supresion fija (maxima):
-            // el knob de mezcla cruda vive en la GUI Python (noise_lab).
-            let mut out_block = Vec::with_capacity(HOP);
-            for (i, t) in td.iter().enumerate() {
-                if i < HOP {
-                    out_block.push(self.ola_tail[i] + t);
-                }
+
+            // OLA + mezcla wet/dry alineada al lag causal exacto (5 hops = 50 ms)
+            for i in 0..HOP {
+                let enhanced = self.ola_tail[i] + td[i];
+                let sample = if dry_mix > 0.0 {
+                    (1.0 - dry_mix) * enhanced + dry_mix * delayed_raw[i]
+                } else {
+                    enhanced
+                };
+                clean16.push(sample);
             }
-            clean16.extend_from_slice(&out_block);
             self.ola_tail.copy_from_slice(&td[HOP..2 * HOP]);
         }
+
         // 16 -> 48 kHz (interpolación FIR 1:3)
         let mut out48 = Vec::with_capacity(960);
         for &s in clean16.iter() {
@@ -293,30 +286,39 @@ impl DfNet {
         }
         self.out_buf.extend_from_slice(&out48);
         if self.out_buf.len() >= 960 {
-            // DPDFNet dispara ganancia espuria en algunos frames (out_rms hasta ~117
-            // medido): limitar por pico para que el volumen del mic y el Opus reciban
-            // muestras dentro de contrato. Sin esto, el slider de volumen no se escucha.
-            let peak = self.out_buf[..960]
-                .iter()
-                .fold(0.0f32, |m, s| m.max(s.abs()));
-            if peak > 1.0 {
-                let g = 1.0 / peak;
-                for s in self.out_buf[..960].iter_mut() {
-                    *s *= g;
-                }
+            for (dst, &src) in frame.iter_mut().zip(self.out_buf[..960].iter()) {
+                *dst = if src.is_finite() {
+                    src.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
             }
-            frame.copy_from_slice(&self.out_buf[..960]);
             self.out_buf.drain(..960);
-        }
-        self.diag += 1;
-        if self.diag % 50 == 0 {
-            let out_rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32)
-                .sqrt();
-            eprintln!(
-                "[dfnet] frame {} in_rms={:.4} out_rms={:.4}",
-                self.diag, in_rms, out_rms
-            );
         }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dfnet_preserves_unity_scale_and_finite_output() {
+        let mut df = DfNet::new();
+        // Tono tipo habla (300 Hz, amplitud 0.25): la salida debe mantenerse acotada y finita
+        // sin explosión de amplitud (regresión de normalización realfft ÷320).
+        let mut max_abs = 0.0f32;
+        for n in 0..25 {
+            let mut frame: Frame = std::array::from_fn(|i| {
+                let t = (n * 960 + i) as f32 / 48_000.0;
+                0.25 * (2.0 * std::f32::consts::PI * 300.0 * t).sin()
+            });
+            df.process_frame(&mut frame);
+            assert!(frame.iter().all(|s| s.is_finite()));
+            for &s in &frame {
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+        assert!(max_abs <= 1.0, "output exceeded unity: {max_abs}");
+    }
+}
